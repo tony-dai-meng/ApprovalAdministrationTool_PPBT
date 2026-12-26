@@ -1,0 +1,30 @@
+{
+  "invocation": {
+    "version": "1.0.0",
+    "prefill": {
+      "properties": {
+        "openForDays": { "type": "number", "description": "Only approvals created at least this many days ago. Default 0." },
+        "person": { "type": "string", "description": "Only approvals waiting on someone whose name contains this." },
+        "top": { "type": "number", "description": "How many to list, oldest first (1 to 200). Default 50." }
+      }
+    },
+    "returnTopic": {
+      "properties": {
+        "environment": { "type": "string" },
+        "matching": { "type": "number" },
+        "approvals": { "type": "array", "items": { "type": "object" } },
+        "note": { "type": "string" }
+      }
+    }
+  },
+  "agents": {
+    "version": "1.0.0",
+    "invokable": true,
+    "modes": ["two-way"],
+    "defaultMode": "two-way",
+    "timeoutMS": 60000,
+    "headless": true,
+    "executionModes": ["headless"],
+    "headlessEntry": "dist/headless.js"
+  }
+}
