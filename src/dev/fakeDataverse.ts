@@ -52,10 +52,13 @@ export class FakeDataverse implements DataverseApi {
   }
 
   execute: DataverseApi['execute'] = async ({ operationName }) =>
-    operationName === 'WhoAmI' ? { UserId: this.userId } : { Detail: { EnvironmentId: 'Default-00000000-0000-0000-0000-000000000000' } }
+    operationName === 'WhoAmI' ? { UserId: this.userId } : { Detail: { EnvironmentId: 'Default-00000000-0000-0000-0000-000000000000', TenantId: 'tenant' } }
 
-  getEntityRelatedMetadata = (async () => ({
-    value: Object.entries(this.captions).map(([LogicalName, Label]) => ({ LogicalName, DisplayName: { UserLocalizedLabel: { Label }, LocalizedLabels: [] } })),
+  /** The request table's allow-reassignment column, where an environment has one. */
+  requestColumn = ''
+
+  getEntityRelatedMetadata = (async (table: string) => ({
+    value: table === 'msdyn_flow_approvalrequest' ? (this.requestColumn ? [{ LogicalName: this.requestColumn, IsValidForUpdate: true }] : []) : Object.entries(this.captions).map(([LogicalName, Label]) => ({ LogicalName, DisplayName: { UserLocalizedLabel: { Label }, LocalizedLabels: [] } })),
   })) as unknown as DataverseApi['getEntityRelatedMetadata']
 
   private select(entity: XmlElement): Row[] {

@@ -3,6 +3,7 @@ import { sampleDataverse } from '../src/dev/sampleData'
 import { DEFAULT_FILTER, loadApprovals } from '../src/services/approvals'
 import { CURRENTLY_WITH } from '../src/services/columns'
 import { loadFlow } from '../src/services/flow'
+import type { Row } from '../src/services/dataverse'
 import { validateFilter, withGridFilters, withoutMarker } from '../src/services/filterXml'
 import { EMPTY_GRID, type GridState, filterValues, gridFiltersAsFetchXml, toggleStored, visibleApprovals } from '../src/services/grid'
 import { DEFAULT_MESSAGE, draftLink, fillTemplate } from '../src/services/reminder'
@@ -44,6 +45,30 @@ describe('the flow chart', () => {
 
   it('shows each step of a sequential approval', async () => {
     expect(await states('a1')).toEqual([['sam approved'], ['ana waiting'], ['ben notstarted']])
+  })
+  it('reads the comment left with a response, trimmed', async () => {
+    const dataverse = sampleDataverse()
+    const { steps } = await loadFlow(dataverse, 'a1')
+    expect(steps.map((step) => step.people[0].comment)).toEqual(['Fine by me & "HR" <b>now</b>.\nCheck the training dates with Ben first.', '', ''])
+    dataverse.tables.msdyn_flow_approvalresponse[0].msdyn_flow_approvalresponse_comments = ' \n '
+    expect((await loadFlow(dataverse, 'a1')).steps[0].people[0].comment).toBe('')
+  })
+  it('lists everyone who had a reassigned request, first to last', async () => {
+    const dataverse = sampleDataverse()
+    const requests = dataverse.tables.msdyn_flow_approvalrequest
+    const chain = async () => {
+      const [person, ...others] = (await loadFlow(dataverse, 'a1')).steps[1].people
+      expect(others).toEqual([])
+      return [...person.reassignedFrom, person].map((holder) => `${holder.id} ${holder.state}`)
+    }
+    expect(await chain()).toEqual(['cleo reassigned', 'ana waiting'])
+    const cleos = requests.find((row) => row.msdyn_flow_approvalrequestid === 'a1-1-cleo')!
+    const bens: Row = { ...cleos, msdyn_flow_approvalrequestid: 'first', _ownerid_value: 'ben' }
+    requests.push(bens)
+    cleos._msdyn_flow_approvalrequest_reassignedfrom_value = 'first'
+    expect(await chain()).toEqual(['ben reassigned', 'cleo reassigned', 'ana waiting'])
+    bens._msdyn_flow_approvalrequest_reassignedfrom_value = 'a1-1-cleo' // pointing at each other must not loop for ever
+    expect(await chain()).toEqual(['ben reassigned', 'cleo reassigned', 'ana waiting'])
   })
   it('shows custom responses, and who never answered a finished approval', async () => {
     expect(await states('a5')).toEqual([['ana responded', 'ben waiting']])

@@ -1,30 +1,36 @@
 import { type PointerEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
-import { runBatch } from './batch'
+import { refusal, resume, runBatch, unfinishedText, words } from './batch'
 import { ActionPanel } from './components/ActionPanel'
 import { Grid } from './components/Grid'
 import { Preview } from './components/Preview'
 import { QueryEditor } from './components/QueryEditor'
-import { CancelWindow, MessageWindow, type OpenDialog, ReassignWindow, RemindWindow, RespondWindow, useDialogs } from './components/dialogs'
+import { CancelWindow, MessageWindow, type OpenDialog, ReassignWindow, RemindWindow, RespondWindow, UnfinishedWindow, useDialogs } from './components/dialogs'
 import { RefreshIcon, SearchIcon } from './components/icons'
-import type { Host } from './host'
+import type { Connection, Host } from './host'
 import {
-  type Action, type Batch, type PendingRequest, type Person, getAdmin, getEmails, getEnvironmentId, getOpenApprovals, getPendingRequests, getPeople,
+  type ActingContext, type Action, type Batch, type PendingRequest, type Person, findUser, getAdmin, getEmails, getEnvironment, getOpenApprovals,
+  getPendingRequests, getPeople, giveBackLeftover,
 } from './services/actions'
 import { DEFAULT_FILTER, type LoadResult, loadApprovals } from './services/approvals'
+import { APPROVAL } from './services/columns'
 import { messageOf } from './services/dataverse'
 import { validateFilter, withGridFilters, withoutMarker } from './services/filterXml'
 import { EMPTY_GRID, type GridState, gridFiltersAsFetchXml, visibleApprovals } from './services/grid'
+import { Journal, unfinished } from './services/journal'
+import { teamsApprovals } from './services/microsoft'
 import { DEFAULT_MESSAGE, DEFAULT_SUBJECT, draftLink, fillTemplate, receivedApprovalsLink } from './services/reminder'
+import { APPROVALS, GRAPH } from './services/signIn'
+import { useSignIn } from './useSignIn'
 
 const NO_APPROVALS: LoadResult = { columns: [], approvals: [], tableColumns: new Set(), queryStart: '' }
 
-type Connection = { name: string; environment: string }
 type Admin = Person & { isAdministrator: boolean }
 
 export function App({ host }: { host: Host }) {
   const [loaded, setLoaded] = useState<LoadResult | null>(null)
   const [connection, setConnection] = useState<Connection | null>(null)
   const [admin, setAdmin] = useState<Admin | null>(null)
+  const [accessProblem, setAccessProblem] = useState('')
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [grid, setGrid] = useState<GridState>(EMPTY_GRID)
@@ -36,11 +42,14 @@ export function App({ host }: { host: Host }) {
   const [split, setSplit] = useState(61)
   const ranFilter = useRef(DEFAULT_FILTER) // used by loads and Refresh: the last one run
   const loadNumber = useRef(0)
-  const [dialog, openDialog] = useDialogs()
+  const offered = useRef('') // the environment whose unfinished actions have been offered
+  const [dialog, openDialog, dismissDialog] = useDialogs()
 
   const tell = useCallback((title: string, text: string) => openDialog<boolean>((close) => <MessageWindow title={title} text={text} close={close} />), [openDialog])
   const ask = useCallback(async (title: string, text: string, yes: string) =>
     (await openDialog<boolean>((close) => <MessageWindow title={title} text={text} yes={yes} close={close} />)) === true, [openDialog])
+
+  const { signIn, signOut, hidePhotos, photos } = useSignIn(host, openDialog, tell)
 
   const load = useCallback(async () => {
     const number = ++loadNumber.current
@@ -49,12 +58,13 @@ export function App({ host }: { host: Host }) {
     try {
       const connected = await host.connection()
       if (!connected) throw new Error('Connect to an environment in Power Platform ToolBox first.')
-      const [result, who] = await Promise.all([loadApprovals(host.dataverse, ranFilter.current), getAdmin(host.dataverse)])
+      const [result, who] = await Promise.all([loadApprovals(host.dataverse, ranFilter.current), getAdmin(host.dataverse).catch(messageOf)])
       if (number !== loadNumber.current) return // another load has started since
       const open = new Set(result.approvals.filter((approval) => approval.open).map((approval) => approval.id))
       setConnection(connected)
       setLoaded(result)
-      setAdmin(who)
+      setAdmin(typeof who === 'string' ? null : who)
+      setAccessProblem(typeof who === 'string' ? who : '')
       setTicked((now) => new Set([...now].filter((id) => open.has(id))))
       setCurrent((now) => (result.approvals.some((approval) => approval.id === now) ? now : result.approvals[0]?.id ?? null))
     } catch (problem) {
@@ -81,10 +91,15 @@ export function App({ host }: { host: Host }) {
     }).finally(load)
     return host.onChange((what) => {
       if (what === 'settings') return void applyTheme()
+      // Another environment: nothing from the last one stays to be acted on.
+      dismissDialog()
+      hidePhotos()
+      setLoaded(null)
       setTicked(new Set())
+      offered.current = ''
       void load()
     })
-  }, [host, load])
+  }, [host, load, dismissDialog, hidePhotos])
 
   const { columns, approvals, tableColumns, queryStart } = loaded ?? NO_APPROVALS
   const state = useDeferredValue(grid)
@@ -95,6 +110,73 @@ export function App({ host }: { host: Host }) {
   const selected = visible.find((approval) => approval.id === current) ?? null
   const chosen = tickedInOrder.length > 0 ? tickedInOrder : selected ? [selected] : []
   const preview = chosen[0] ?? null
+
+  const run = useCallback(async (batch: Batch, connected: Connection, refused: string[] = []) => {
+    const { title, done } = words(batch)
+    if (batch.items.length === 0) {
+      if (batch.savedId) await new Journal(host, connected.url).removeBatch(batch.savedId)
+      return void (refused.length > 0 && await tell(title, refusal(done, refused, 0)))
+    }
+    const { id: environmentId, tenantId } = await getEnvironment(host.dataverse)
+    const account = await signIn(title, tenantId, batch.action === 'Remind' ? GRAPH : APPROVALS)
+    if (!account?.user) return
+    const context: ActingContext = {
+      api: host.dataverse, account, environmentId,
+      teams: teamsApprovals(account, await findUser(host.dataverse, account.user)),
+      journal: new Journal(host, connected.url),
+      async checkConnection() {
+        if ((await host.connection())?.url !== connected.url) throw new Error('The tool has been switched to another environment, so this was stopped.')
+      },
+    }
+    await runBatch(context, batch, { progress: setBusy, tell, ask }, refused)
+    setBusy('')
+    await load()
+  }, [host, signIn, tell, ask, load])
+
+  /** Rows an action that never finished left with the admin, then a batch cut short. Offered once for each connection. */
+  const offerUnfinished = useCallback(async (connected: Connection) => {
+    const journal = new Journal(host, connected.url)
+    const rows = await journal.rows()
+    if (rows.length > 0) {
+      const title = 'Give back borrowed rows'
+      const list = rows.slice(0, 10).map((row) =>
+        `• ${row.title} (${row.table === APPROVAL ? 'the approval' : 'an approval request'}), from ${row.owner.name}, ${new Date(row.borrowedOn).toLocaleString()}`)
+      if (rows.length > 10) list.push(`• and ${rows.length - 10} more`)
+      const text = `An earlier action did not finish (the tool may have closed in the middle), so ${rows.length === 1 ? 'this row was' : 'these rows were'} left assigned to you:\n\n`
+        + `${list.join('\n')}\n\nGive them back to their owners now? Rows someone else has taken since are left as they are.`
+      if (await ask(title, text, 'Give back')) {
+        setBusy('Giving rows back...')
+        const results: string[] = []
+        for (const row of rows) {
+          try {
+            results.push(`${row.title}: ${await giveBackLeftover(host.dataverse, row)}`)
+            await journal.returned(row.id)
+          } catch (problem) {
+            results.push(`${row.title}: not given back (${messageOf(problem)})`)
+          }
+        }
+        setBusy('')
+        await tell(title, results.join('\n'))
+        await load()
+      }
+    }
+
+    const [batch] = await journal.batches()
+    if (!batch) return
+    const { title } = words(batch)
+    const answer = await openDialog<'retry' | 'forget'>((close) =>
+      <UnfinishedWindow title={title} text={unfinishedText(batch)} canRetry={unfinished(batch).length > 0} close={close} />)
+    if (!answer) return
+    if (answer === 'forget') return await journal.removeBatch(batch.id)
+    const { batch: rest, refused } = await resume(host.dataverse, batch)
+    await run(rest, connected, refused)
+  }, [host, ask, tell, openDialog, load, run])
+
+  useEffect(() => {
+    if (!loaded || !connection || !admin?.isAdministrator || offered.current === connection.url) return
+    offered.current = connection.url
+    offerUnfinished(connection).catch((problem) => tell('Unfinished actions', messageOf(problem))).finally(() => setBusy(''))
+  }, [loaded, connection, admin, offerUnfinished, tell])
 
   function changeGrid(next: GridState) {
     setGrid(next)
@@ -112,11 +194,13 @@ export function App({ host }: { host: Host }) {
   }
 
   async function resetSettings() {
-    if (!(await ask('Reset settings', "Put back the default query, column names and reminder wording?", 'Reset'))) return
+    if (!(await ask('Reset settings', 'Put back the default query, column names, reminder wording and Microsoft sign-in?', 'Reset'))) return
     await host.setSetting('ui.logicalNames', false)
     await host.setSetting('query.filter', DEFAULT_FILTER)
     await host.setSetting('reminder.subject', DEFAULT_SUBJECT)
     await host.setSetting('reminder.message', DEFAULT_MESSAGE)
+    await host.setSetting('signIn.clientId', '')
+    signOut()
     ranFilter.current = DEFAULT_FILTER
     setFilter(DEFAULT_FILTER)
     setLogicalNames(false)
@@ -136,15 +220,8 @@ export function App({ host }: { host: Host }) {
         environment: `${connection!.name} (${connection!.environment})`,
         progress: setBusy,
       }
-      if (action === 'Remind') return await remind(context)
-      const batch = await chooseBatch(action, context)
-      if (!batch || !host.teams) return
-      await runBatch(host.dataverse, host.teams, await getEnvironmentId(host.dataverse), batch, {
-        progress: setBusy,
-        tell: (...message) => { setBusy(''); return tell(...message) },
-        ask: (...question) => { setBusy(''); return ask(...question) },
-      })
-      await load()
+      const batch = action === 'Remind' ? await remind(context) : await chooseBatch(action, context)
+      if (batch) await run(batch, connection!)
     } catch (problem) {
       setBusy('')
       await tell(title, messageOf(problem))
@@ -181,13 +258,16 @@ export function App({ host }: { host: Host }) {
       <div className="split" style={{ gridTemplateColumns: `minmax(0, ${split}fr) 5px minmax(0, ${100 - split}fr)` }}>
         {error ? <div className="grid failed"><p role="alert">{error}</p></div> : (
           <Grid columns={columns} approvals={approvals} visible={visible} state={state} onState={changeGrid} logicalNames={logicalNames}
-            ticked={ticked} onTicked={setTicked} current={current} onCurrent={setCurrent} />
+            ticked={ticked} onTicked={setTicked} current={current} onCurrent={setCurrent}
+            emptyText={loaded && approvals.length === 0 ? 'No approvals match the query.' : ''} />
         )}
         <div className="splitter" onPointerDown={startSplit} />
         <div className="side">
-          <Preview approval={preview} dataverse={host.dataverse} onOpenLink={(url) => void host.openLink(url)} />
-          <ActionPanel enabled={!busy && chosen.some((approval) => approval.open)} custom={chosen.some((approval) => approval.custom)}
-            isAdministrator={admin?.isAdministrator ?? true} canSignInToTeams={host.teams !== null} onAction={(action) => void onAction(action)} />
+          <Preview approval={preview} dataverse={host.dataverse} photos={photos} onOpenLink={(url) => void host.openLink(url)} />
+          <ActionPanel enabled={!busy && admin !== null && chosen.some((approval) => approval.open)} custom={chosen.some((approval) => approval.custom)}
+            reason={accessProblem ? `Could not check your security roles, so the actions are off: ${accessProblem}`
+              : admin && !admin.isAdministrator ? 'You must be a System Administrator for this environment to use these functions.' : ''}
+            onAction={(action) => void onAction(action)} />
         </div>
       </div>
       {busy && !dialog && <div className="busy" role="status"><div>{busy}</div></div>}
@@ -254,7 +334,7 @@ async function chooseBatch(action: Exclude<Action, 'Remind'>, context: ActionCon
     ))
     return result && {
       action, comment: result.comment, newApprover: result.newApprover,
-      items: result.requests.map((target) => ({ target, label: `${target.title} (${target.approver.name})` })),
+      items: result.requests.filter((request) => request.approver.id !== result.newApprover.id).map((target) => ({ target, label: `${target.title} (${target.approver.name})` })),
     }
   }
 
@@ -275,35 +355,42 @@ async function chooseBatch(action: Exclude<Action, 'Remind'>, context: ActionCon
   }
 }
 
-/** Opens an Outlook draft for each approver picked. The admin sends them. */
-async function remind(context: ActionContext): Promise<void> {
+/** Opens the reminder window. Returns the emails to send; or opens drafts of them and returns null. */
+async function remind(context: ActionContext): Promise<Batch | null> {
   const { host, openDialog, tell, ask, admin, environment, progress } = context
   const found = await findRequests(context, 'Remind', 'no one to remind')
-  if (!found) return
+  if (!found) return null
+  const { requests, skipped } = found
   const people = found.requests.map((request) => request.approver.id)
   const [link, emails, settings] = await Promise.all([
-    getEnvironmentId(host.dataverse).then(receivedApprovalsLink), getEmails(host.dataverse, people), host.getSettings(),
+    getEnvironment(host.dataverse).then(({ id }) => receivedApprovalsLink(id)), getEmails(host.dataverse, people), host.getSettings(),
   ])
-  const canEmail = (request: PendingRequest) => request.approver.id !== admin.id && Boolean(emails.get(request.approver.id))
-  const requests = found.requests.filter(canEmail)
-  const skipped = [...found.skipped, ...found.requests.filter((request) => !canEmail(request))
-    .map((request) => `${request.title} (${request.approver.id === admin.id ? 'it is waiting on you' : `${request.approver.name} has no email address`})`)]
-  if (requests.length === 0) return void (await tell('Remind', `There is no one to remind:\n${skipped.join('\n')}`))
 
   const fill = (request: PendingRequest, template: string) => fillTemplate(template, { approver: request.approver.name, title: request.title, sender: admin.name, link })
   const subject = settings['reminder.subject'] ?? DEFAULT_SUBJECT
   const message = settings['reminder.message'] ?? DEFAULT_MESSAGE
-  const result = await openDialog<{ subject: string; message: string; requests: PendingRequest[] }>((close) => (
+  const result = await openDialog<{ subject: string; message: string; requests: PendingRequest[]; send: boolean }>((close) => (
     <RemindWindow title={`Remind about ${quantity(approvalsOf(requests))}`} {...{ subject, message, requests, skipped, environment, fill, close }} />
   ))
-  if (!result) return
+  if (!result) return null
   if ((result.subject !== subject.trim() || result.message !== message.trim())
     && (await ask('Remind', "You changed the reminder's wording. Make it your default for future reminders?", 'Yes'))) {
     await host.setSetting('reminder.subject', result.subject)
     await host.setSetting('reminder.message', result.message)
   }
+  if (result.send) {
+    return {
+      action: 'Remind', comment: '', reminder: { subject: result.subject, message: result.message, sender: admin.name },
+      items: result.requests.map((target) => ({ target, label: `${target.title} (${target.approver.name})` })),
+    }
+  }
+
+  const without = result.requests.filter((request) => !emails.get(request.approver.id)).map((request) => `${request.title}: ${request.approver.name} has no email address.`)
   for (const request of result.requests) {
+    if (!emails.get(request.approver.id)) continue
     progress(`Opening a draft to ${request.approver.name}...`)
     await host.openLink(draftLink(emails.get(request.approver.id)!, fill(request, result.subject), fill(request, result.message)))
   }
+  if (without.length > 0) await tell('Remind', `No draft could be opened for:\n\n${without.join('\n')}`)
+  return null
 }

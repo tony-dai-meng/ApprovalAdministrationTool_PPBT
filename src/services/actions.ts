@@ -1,3 +1,7 @@
+import { sendEmail } from './microsoft'
+import type { BorrowedRow, Journal, Reminder } from './journal'
+import { fillTemplate, fillTemplateAsHtml, receivedApprovalsLink } from './reminder'
+import type { Account, SignedInUser } from './signIn'
 import { APPROVAL, CURRENT_STEP, MODEL_TYPE, REQUEST, RESPONSE, TITLE, waitsForEveryone } from './columns'
 import {
   type DataverseApi, type Reference, type Row, attributes, condition, fetchAll, fetchByIds, fetchOne, lookup, messageOf, numberOf, textOf,
@@ -12,7 +16,7 @@ import {
 export type Action = 'Approve' | 'Reject' | 'Respond' | 'Reassign' | 'Cancel' | 'Remind'
 export interface Person { id: string; name: string; email: string }
 
-/** A signed-in way to call https://approvals.teams.microsoft.com. Power Platform ToolBox cannot provide one yet. */
+/** The Teams Approvals API, called as the person signed in. */
 export interface TeamsApprovals {
   user: Person
   send(method: 'POST' | 'DELETE', path: string, body?: unknown): Promise<void>
@@ -34,7 +38,22 @@ export interface PendingRequest {
 
 export interface OpenApproval { approvalId: string; title: string; owner: Reference }
 export interface BatchItem { target: PendingRequest | OpenApproval; label: string; response?: string }
-export interface Batch { action: Action; comment: string; newApprover?: Person; items: BatchItem[] }
+export interface Batch {
+  /** The journal's ID of the batch cut short that this finishes: it stays there until this one takes its place. */
+  savedId?: string
+  action: Action; comment: string; newApprover?: Person; reminder?: Reminder; items: BatchItem[]
+}
+
+/** What an action needs besides what to do. */
+export interface ActingContext {
+  api: DataverseApi
+  teams: TeamsApprovals
+  account: Account
+  journal: Journal
+  environmentId: string
+  /** Throws if the tool has been switched to another environment, whose rows must not be touched. */
+  checkConnection(): Promise<void>
+}
 
 const REQUEST_APPROVAL = `${REQUEST}_approval`
 const REQUEST_STEP = `${REQUEST}_stepnumber`
@@ -64,15 +83,26 @@ export async function getAdmin(api: DataverseApi): Promise<Person & { isAdminist
   return { ...toPerson(user), id, isAdministrator: direct.length + throughTeam.length > 0 }
 }
 
-export async function getEnvironmentId(api: DataverseApi): Promise<string> {
+/** The user in this environment who signed in to Microsoft. */
+export async function findUser(api: DataverseApi, { objectId, userName }: SignedInUser): Promise<Person> {
+  const columns = attributes('fullname', 'internalemailaddress')
+  const byId = objectId ? await fetchAll(api, 'systemuser', columns + filter(condition('azureactivedirectoryobjectid', objectId))) : []
+  const [user] = byId.length > 0 ? byId : await fetchAll(api, 'systemuser', `${columns}<filter type="or">`
+    + `${condition('domainname', userName)}${condition('internalemailaddress', userName)}</filter>`)
+  if (!user) throw new Error(`You signed in to Microsoft as ${userName}, but no user in this environment has that sign-in name or email.`)
+  return toPerson(user)
+}
+
+/** The Power Platform environment, and the tenant to sign in to. */
+export async function getEnvironment(api: DataverseApi): Promise<{ id: string; tenantId: string }> {
   const result = await api.execute({
     operationName: 'RetrieveCurrentOrganization',
     operationType: 'function',
     parameters: { AccessType: "Microsoft.Dynamics.CRM.EndpointAccessType'Default'" },
   })
-  const id = (result.Detail as Row | undefined)?.EnvironmentId
-  if (!id) throw new Error('Dataverse did not say which Power Platform environment this is.')
-  return String(id)
+  const detail = result.Detail as Row | undefined
+  if (!detail?.EnvironmentId || !detail.TenantId) throw new Error('Dataverse did not say which Power Platform environment this is.')
+  return { id: String(detail.EnvironmentId), tenantId: String(detail.TenantId) }
 }
 
 /** The chosen approvals' requests still to be answered: active, on an open approval and on its current step. */
@@ -162,6 +192,11 @@ export async function getEmails(api: DataverseApi, userIds: string[]): Promise<M
   return new Map(rows.map((row) => [textOf(row, 'systemuserid'), textOf(row, 'internalemailaddress')]))
 }
 
+/** Someone's Entra object ID, for emailing them through Microsoft Graph; '' if they have none. */
+async function entraId(api: DataverseApi, userId: string): Promise<string> {
+  return textOf(await fetchOne(api, 'systemuser', userId, ['azureactivedirectoryobjectid']), 'azureactivedirectoryobjectid')
+}
+
 const toPerson = (row: Row): Person => ({ id: textOf(row, 'systemuserid'), name: textOf(row, 'fullname'), email: textOf(row, 'internalemailaddress') })
 
 /** Why a request cannot be reassigned to someone, or null if it can. */
@@ -180,14 +215,18 @@ export async function precheck(api: DataverseApi, batch: Batch, item: BatchItem,
   const { target, response } = item
   try {
     if (!('approver' in target)) {
-      await checkOpen(await fetchOne(api, APPROVAL, target.approvalId, ['statecode']))
+      checkOpen(await fetchOne(api, APPROVAL, target.approvalId, ['statecode']))
       return null
+    }
+    if (batch.action === 'Remind') {
+      if (target.approver.id === user.id) throw new Refusal('That approver is you, so there is no one to remind.')
+      if (!(await entraId(api, target.approver.id))) throw new Refusal(`${target.approver.name} has no Microsoft Entra ID account, so cannot be emailed.`)
     }
     await checkStillWaiting(api, target)
     if (batch.newApprover) {
       if (batch.newApprover.id === user.id) throw new Refusal("Teams won't reassign an approval to the person doing the reassigning. Pick someone else.")
       await checkNotInSteps(api, target, batch.newApprover)
-    } else {
+    } else if (batch.action !== 'Remind') {
       if (!target.choices.some((choice) => choice.toLowerCase() === response?.toLowerCase())) {
         throw new Refusal(`"${response}" is not one of its responses (${target.choices.join(', ')}).`)
       }
@@ -244,64 +283,77 @@ let waitSeconds = 20
 export const setWaitSeconds = (seconds: number) => { waitSeconds = seconds }
 
 /** Checks and acts on one item. Returns a warning ('' if none); throws, with its changes undone, if it was not done. */
-export async function act(api: DataverseApi, teams: TeamsApprovals, batch: Batch, item: BatchItem, environmentId: string): Promise<string> {
-  const problem = await precheck(api, batch, item, teams.user)
+export async function act(on: ActingContext, batch: Batch, item: BatchItem): Promise<string> {
+  await on.checkConnection()
+  const problem = await precheck(on.api, batch, item, on.teams.user)
   if (problem) throw new Error(problem)
   const { target } = item
-  if (!('approver' in target)) return cancel(api, teams, target, batch.comment, environmentId)
-  return batch.newApprover
-    ? reassign(api, teams, target, batch.newApprover, batch.comment, environmentId)
-    : respond(api, teams, target, item.response!, batch.comment, environmentId)
+  if (!('approver' in target)) return cancel(on, target, batch.comment)
+  if (batch.reminder) return remind(on, target, batch.reminder)
+  return batch.newApprover ? reassign(on, target, batch.newApprover, batch.comment) : respond(on, target, item.response!, batch.comment)
 }
 
-async function respond(api: DataverseApi, teams: TeamsApprovals, request: PendingRequest, response: string, comment: string, environmentId: string) {
+async function respond(on: ActingContext, request: PendingRequest, response: string, comment: string) {
+  const { api, teams } = on
   const recordOwner = await approvalOwner(api, request.approvalId)
   const countResponses = async () => (await fetchAll(api, RESPONSE, attributes('ownerid')
     + filter(condition(RESPONSE_APPROVAL, request.approvalId), condition('ownerid', teams.user.id)))).length
   const before = await countResponses()
   await undoable(async (undo) => {
-    await takeOver(api, REQUEST, request.id, request.approver, teams.user, undo)
+    await takeOver(on, requestRow(request), undo)
     await teams.send('POST', '/api/UpdateApproval', {
-      ApprovalId: request.approvalId, Properties: { Response: response, Comments: comment }, FlowEnvironment: environmentId,
+      ApprovalId: request.approvalId, Properties: { Response: response, Comments: comment }, FlowEnvironment: on.environmentId,
     })
   })
   const recorded = await waitUntil(async () => (await countResponses()) > before)
   return lines(
     recorded ? '' : 'Teams accepted it, but the response has not appeared in Dataverse yet. Refresh in a minute to check.',
-    await giveBack(api, REQUEST, request.id, request.approver, teams.user, 'the request'),
+    await giveBack(on, requestRow(request), 'the request'),
     await keepRecordOwner(api, request.approvalId, recordOwner),
   )
 }
 
-async function reassign(api: DataverseApi, teams: TeamsApprovals, request: PendingRequest, newApprover: Person, comment: string, environmentId: string) {
+async function reassign(on: ActingContext, request: PendingRequest, newApprover: Person, comment: string) {
+  const { api, teams } = on
   const recordOwner = await approvalOwner(api, request.approvalId)
+  const requestColumn = await requestAllowReassign(api)
   await undoable(async (undo) => {
-    await switchOn(api, request.approvalId, ALLOW_REASSIGN, undo)
-    await takeOver(api, REQUEST, request.id, request.approver, teams.user, undo)
+    await switchOn(api, APPROVAL, request.approvalId, ALLOW_REASSIGN, undo)
+    if (requestColumn) await switchOn(api, REQUEST, request.id, requestColumn, undo)
+    await takeOver(on, requestRow(request), undo)
     await teams.send('POST', '/api/reassignApproval', {
       AssignedTo: newApprover.email, ApprovalId: request.approvalId, ApprovalRequestId: request.id,
-      Properties: { Response: '', Comments: comment }, FlowEnvironment: environmentId,
+      Properties: { Response: '', Comments: comment }, FlowEnvironment: on.environmentId,
     })
   })
   return lines(
-    await giveBack(api, REQUEST, request.id, request.approver, teams.user, 'the old request'),
+    await giveBack(on, requestRow(request), 'the old request'),
     await keepRecordOwner(api, request.approvalId, recordOwner),
   )
 }
 
-async function cancel(api: DataverseApi, teams: TeamsApprovals, approval: OpenApproval, comment: string, environmentId: string) {
-  const { approvalId, owner } = approval
+async function cancel(on: ActingContext, approval: OpenApproval, comment: string) {
+  const { api, teams } = on
+  const { approvalId } = approval
+  const row: BorrowableRow = { table: APPROVAL, id: approvalId, title: approval.title, owner: approval.owner }
   await undoable(async (undo) => {
-    await switchOn(api, approvalId, ALLOW_CANCEL, undo)
-    await takeOver(api, APPROVAL, approvalId, owner, teams.user, undo)
-    await teams.send('DELETE', `/api/cancelApproval/${approvalId}?flowEnvironment=${encodeURIComponent(environmentId)}`)
+    await switchOn(api, APPROVAL, approvalId, ALLOW_CANCEL, undo)
+    await takeOver(on, row, undo)
+    await teams.send('DELETE', `/api/cancelApproval/${approvalId}?flowEnvironment=${encodeURIComponent(on.environmentId)}`)
   })
   const closed = await waitUntil(async () => numberOf(await fetchOne(api, APPROVAL, approvalId, ['statecode']), 'statecode') === 1)
   return lines(
     closed ? '' : 'Teams accepted it, but the approval is still open in Dataverse. Refresh in a minute to check.',
-    await giveBack(api, APPROVAL, approvalId, owner, teams.user, 'the approval'),
+    await giveBack(on, row, 'the approval'),
     comment.trim() ? await attempt(() => attachComment(api, approvalId, comment), 'Done, but the comment could not be attached: ') : '',
   )
+}
+
+/** Emails the approver from the admin's mailbox. Nothing in Dataverse changes. */
+async function remind(on: ActingContext, request: PendingRequest, { subject, message, sender }: Reminder) {
+  const values = { approver: request.approver.name, title: request.title, sender, link: receivedApprovalsLink(on.environmentId) }
+  await sendEmail(on.account, await entraId(on.api, request.approver.id), fillTemplate(subject, values), fillTemplateAsHtml(message, values))
+  return ''
 }
 
 /** Attached as a text file: Teams shows a note without a file as "null.txt". */
@@ -338,24 +390,53 @@ async function attempt(action: () => Promise<unknown>, prefix: string): Promise<
 
 const lines = (...texts: string[]) => texts.filter(Boolean).join('\n')
 
-async function switchOn(api: DataverseApi, approvalId: string, column: string, undo: Undo[]) {
-  if ((await fetchOne(api, APPROVAL, approvalId, [column]))[column] !== false) return
-  await api.update(APPROVAL, approvalId, { [column]: true })
-  undo.push(() => api.update(APPROVAL, approvalId, { [column]: false }))
+async function switchOn(api: DataverseApi, table: string, id: string, column: string, undo: Undo[]) {
+  if ((await fetchOne(api, table, id, [column]))[column] !== false) return
+  await api.update(table, id, { [column]: true })
+  undo.push(() => api.update(table, id, { [column]: false }))
 }
+
+/** Some environments have an allow-reassignment switch on the request too; '' where there is none. */
+async function requestAllowReassign(api: DataverseApi): Promise<string> {
+  const metadata = (await api.getEntityRelatedMetadata(REQUEST, 'Attributes', ['LogicalName', 'IsValidForUpdate'])) as unknown as { value: Row[] }
+  const column = metadata.value.find((row) => textOf(row, 'LogicalName').endsWith('allowreassignment') && row.IsValidForUpdate === true)
+  return column ? textOf(column, 'LogicalName') : ''
+}
+
+interface BorrowableRow { table: string; id: string; title: string; owner: Reference }
+const requestRow = (request: PendingRequest): BorrowableRow => ({ table: REQUEST, id: request.id, title: request.title, owner: request.approver })
 
 const setOwner = (api: DataverseApi, table: string, id: string, owner: { id: string; type?: string }) =>
   api.update(table, id, { 'ownerid@odata.bind': `/${owner.type ?? 'systemuser'}s(${owner.id})` })
 
-async function takeOver(api: DataverseApi, table: string, id: string, owner: Reference, user: Person, undo: Undo[]) {
-  if (owner.id === user.id) return
-  undo.push(() => setOwner(api, table, id, owner)) // before assigning: a call that fails may still have gone through
-  await setOwner(api, table, id, { id: user.id })
+/** Assigns a row to the admin, written to the journal first. */
+async function takeOver({ api, journal, teams }: ActingContext, { table, id, title, owner }: BorrowableRow, undo: Undo[]) {
+  if (owner.id === teams.user.id) return
+  await journal.borrowed({ table, id, title, owner, borrowerId: teams.user.id })
+  undo.push(async () => { // before assigning: a call that fails may still have gone through
+    await setOwner(api, table, id, owner)
+    await journal.returned(id)
+  })
+  await setOwner(api, table, id, { id: teams.user.id })
 }
 
-async function giveBack(api: DataverseApi, table: string, id: string, owner: Reference, user: Person, what: string) {
-  if (owner.id === user.id) return ''
-  return attempt(() => setOwner(api, table, id, owner), `Done, but ${what} could not be given back to ${owner.name} (it is still owned by ${user.name}): `)
+async function giveBack({ api, journal, teams }: ActingContext, { table, id, owner }: BorrowableRow, what: string) {
+  if (owner.id === teams.user.id) return ''
+  const problem = await attempt(() => setOwner(api, table, id, owner),
+    `Done, but ${what} could not be given back to ${owner.name} (it is still owned by ${teams.user.name}): `)
+  if (!problem) await journal.returned(id).catch(() => {}) // if this fails it is offered again later, and found to be back
+  return problem
+}
+
+/** Gives a row left with the admin by an earlier action back to its owner, if the admin still has it. Says what happened. */
+export async function giveBackLeftover(api: DataverseApi, { table, id, owner, borrowerId }: BorrowedRow): Promise<string> {
+  const [row] = await fetchAll(api, table, attributes('ownerid') + filter(condition(`${table}id`, id)))
+  if (!row) return 'it no longer exists'
+  const now = lookup(row, 'ownerid')
+  if (now?.id === owner.id) return `already back with ${owner.name}`
+  if (now?.id !== borrowerId) return 'now owned by someone else, left as it is'
+  await setOwner(api, table, id, owner)
+  return `given back to ${owner.name}`
 }
 
 const approvalOwner = async (api: DataverseApi, approvalId: string) => lookup(await fetchOne(api, APPROVAL, approvalId, ['ownerid']), 'ownerid')

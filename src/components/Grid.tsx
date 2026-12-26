@@ -20,9 +20,11 @@ interface Props {
   onTicked(ticked: Set<string>): void
   current: string | null
   onCurrent(id: string): void
+  /** Said in place of rows when the query returned none. */
+  emptyText: string
 }
 
-export function Grid({ columns, approvals, visible, state, onState, logicalNames, ticked, onTicked, current, onCurrent }: Props) {
+export function Grid({ columns, approvals, visible, state, onState, logicalNames, ticked, onTicked, current, onCurrent, emptyText }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
   const [widths, setWidths] = useState<Record<string, number>>({})
   const [menu, setMenu] = useState<{ column: string; left: number; top: number } | null>(null)
@@ -150,6 +152,7 @@ export function Grid({ columns, approvals, visible, state, onState, logicalNames
           {last < visible.length && <tr style={{ height: (visible.length - last) * ROW_HEIGHT }} />}
         </tbody>
       </table>
+      {emptyText && <p className="none">{emptyText}</p>}
       {menu && (
         <FilterMenu {...menu} key={menu.column} values={filterValues(approvals, columns, state, menu.column)} kept={state.filters[menu.column] ?? null}
           onApply={(kept) => setFilter(menu.column, kept)} onClose={() => setMenu(null)} />

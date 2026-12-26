@@ -2,7 +2,7 @@
   "name": "pptb-approval-admin-tool",
   "version": "0.1.0",
   "displayName": "PA Approval Admin Tool",
-  "description": "See every Power Automate approval in an environment, who it is waiting on, and remind the people holding it up.",
+  "description": "See, approve, reject, reassign, cancel and chase every Power Automate approval in an environment.",
   "license": "MIT",
   "main": "index.html",
   "icon": "icons/thumbs-up.svg",
@@ -60,5 +60,25 @@
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "tar": "^8.1.10"
+  },
+  "cspExceptions": {
+    "connect-src": [
+      {
+        "domain": "https://login.microsoftonline.com",
+        "exceptionReason": "Signs you in to Microsoft, when you first use an action. Your password is only ever typed on Microsoft's own page."
+      },
+      {
+        "domain": "https://approvals.teams.microsoft.com",
+        "exceptionReason": "Approves, rejects, reassigns and cancels approvals, through the service Microsoft Teams uses."
+      },
+      {
+        "domain": "https://graph.microsoft.com",
+        "exceptionReason": "Sends the reminders you choose to send from your mailbox, and shows people's profile photos. Everything else works without it.",
+        "optional": true
+      }
+    ]
   }
 }

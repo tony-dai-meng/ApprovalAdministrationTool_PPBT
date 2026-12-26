@@ -5,8 +5,8 @@ interface Props {
   enabled: boolean
   /** Whether a chosen approval has custom responses: Approve and Reject mean nothing for it, so one Action button replaces them. */
   custom: boolean
-  isAdministrator: boolean
-  canSignInToTeams: boolean
+  /** Why every button is off whatever is selected, or ''. */
+  reason: string
   onAction(action: Action): void
 }
 
@@ -19,17 +19,13 @@ const BUTTONS: { action: Action; text: string; tone: string }[] = [
   { action: 'Remind', text: 'Remind', tone: 'brand' },
 ]
 
-export function ActionPanel({ enabled, custom, isAdministrator, canSignInToTeams, onAction }: Props) {
+export function ActionPanel({ enabled, custom, reason, onAction }: Props) {
   const hidden: Action[] = custom ? ['Approve', 'Reject'] : ['Respond']
-  const reason = !isAdministrator ? 'You must be a System Administrator for this environment to use these functions.'
-    : !canSignInToTeams ? "Only Remind works here for now: the others need a Microsoft Teams sign-in, which Power Platform ToolBox can't give tools yet."
-      : ''
   return (
     <div className="actions">
       <div className="buttons">
         {BUTTONS.filter(({ action }) => !hidden.includes(action)).map(({ action, text, tone }) => (
-          <button key={action} className={`fluent ${tone}`} disabled={!enabled || !isAdministrator || (action !== 'Remind' && !canSignInToTeams)}
-            onClick={() => onAction(action)}>{text}</button>
+          <button key={action} className={`fluent ${tone}`} disabled={!enabled || reason !== ''} onClick={() => onAction(action)}>{text}</button>
         ))}
       </div>
       {reason && <div className="reason">{reason}</div>}

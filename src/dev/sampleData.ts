@@ -44,15 +44,18 @@ interface Sample {
   step?: number
   status?: number
   choices?: string[]
-  /** Who answered: [person, step, answer]. */
-  answers?: [string, number, string][]
+  /** Who answered: [person, step, answer, comment]. */
+  answers?: [string, number, string, string?][]
+  /** Requests passed on: [who had it, step, who it went to]. */
+  reassigned?: [string, number, string][]
   details?: string
   daysAgo: number
 }
 
 const SAMPLES: Sample[] = [
   {
-    id: 'a1', title: 'Q3 budget increase', model: 'sequential', steps: [['sam'], ['ana'], ['ben']], step: 1, daysAgo: 12, answers: [['sam', 0, 'Approve']],
+    id: 'a1', title: 'Q3 budget increase', model: 'sequential', steps: [['sam'], ['ana'], ['ben']], step: 1, daysAgo: 12, answers: [['sam', 0, 'Approve', 'Fine by me & "HR" <b>now</b>.\nCheck the training dates with Ben first.']],
+    reassigned: [['cleo', 1, 'ana']],
     details: 'Please approve the **budget** for Q3.\n\n| Item | Cost |\n| --- | --- |\n| Licences | $4,200 |\n| Training | $1,800 |\n\n[See the plan](https://example.com/plan)',
   },
   { id: 'a2', title: 'New laptop for Ben', model: 'basic', steps: [['cleo', 'sam']], daysAgo: 3, details: 'A **laptop** for the design team.' },
@@ -108,7 +111,14 @@ export function sampleDataverse(options: { administrator?: boolean } = {}): Fake
       setOwner(request, 'ownerid', person, users)
       requests.push(request)
     }))
-    for (const [person, step, answer] of sample.answers ?? []) addResponse(responses, users, sample.id, step, person, answer)
+    for (const [person, step, to] of sample.reassigned ?? []) {
+      const request = requests.find((row) => row.msdyn_flow_approvalrequestid === `${sample.id}-${step}-${to}`)!
+      const earlier: Row = { ...request, msdyn_flow_approvalrequestid: `${sample.id}-${step}-${person}`, statecode: 1, statuscode: 192350000 }
+      setOwner(earlier, 'ownerid', person, users)
+      request._msdyn_flow_approvalrequest_reassignedfrom_value = earlier.msdyn_flow_approvalrequestid
+      requests.push(earlier)
+    }
+    for (const [person, step, answer, comment] of sample.answers ?? []) addResponse(responses, users, sample.id, step, person, answer, comment)
   }
   return new FakeDataverse({
     systemuser: users,
@@ -120,11 +130,12 @@ export function sampleDataverse(options: { administrator?: boolean } = {}): Fake
   }, 'admin', CAPTIONS)
 }
 
-export function addResponse(responses: Row[], users: Row[], approvalId: string, step: number, person: string, answer: string) {
+export function addResponse(responses: Row[], users: Row[], approvalId: string, step: number, person: string, answer: string, comment = '') {
   const response: Row = {
     _msdyn_flow_approvalresponse_approval_value: approvalId,
     msdyn_flow_approvalresponse_stepnumber: step,
     msdyn_flow_approvalresponse_response: answer,
+    msdyn_flow_approvalresponse_comments: comment,
   }
   setOwner(response, 'ownerid', person, users)
   responses.push(response)

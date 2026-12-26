@@ -1,12 +1,14 @@
-import type { TeamsApprovals } from './services/actions'
 import type { DataverseApi } from './services/dataverse'
+import type { JournalData } from './services/journal'
+import { type Account, MicrosoftAccount } from './services/signIn'
 
 /** What the tool needs from the app it runs in. */
 export interface Host {
   dataverse: DataverseApi
-  /** Null where the app cannot sign in to the Teams Approvals API: the actions that need it are then off. */
-  teams: TeamsApprovals | null
-  connection(): Promise<{ name: string; environment: string } | null>
+  connection(): Promise<Connection | null>
+  /** A Microsoft account to sign in with, in the tenant. Without a client ID, it signs in as Microsoft's Teams client. */
+  account(tenantId: string, clientId: string): Account
+  copy(text: string): Promise<void>
   openLink(url: string): Promise<void>
   theme(): Promise<'light' | 'dark'>
   /** Calls back when the connection or the app's settings (such as its theme) change. */
@@ -15,8 +17,11 @@ export interface Host {
   setSetting<K extends keyof Settings>(key: K, value: Settings[K]): Promise<void>
 }
 
-export interface Settings {
+export interface Connection { name: string; environment: string; url: string }
+
+export interface Settings extends JournalData {
   'ui.logicalNames': boolean
+  'signIn.clientId': string
   'query.filter': string
   'reminder.subject': string
   'reminder.message': string
@@ -32,8 +37,9 @@ function toolBoxHost(): Host {
   const toolbox = window.toolboxAPI
   return {
     dataverse: window.dataverseAPI,
-    teams: null,
     connection: () => toolbox.connections.getActiveConnection(),
+    account: (tenantId, clientId) => new MicrosoftAccount(tenantId, clientId),
+    copy: (text) => toolbox.utils.copyToClipboard(text),
     openLink: (url) => toolbox.utils.openInConnectionBrowser(url),
     theme: () => toolbox.utils.getCurrentTheme(),
     onChange(callback) {

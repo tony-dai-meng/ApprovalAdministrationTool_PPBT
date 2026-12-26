@@ -1,14 +1,30 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { type Action, type PendingRequest, type Person, whyNotReassignTo } from '../services/actions'
+import type { Host } from '../host'
+import type { SignInCode } from '../services/signIn'
 import { DEFAULT_MESSAGE, DEFAULT_SUBJECT, PLACEHOLDERS } from '../services/reminder'
 
-/** Shows one window at a time; `open` resolves with what its content closes with (null if dismissed). */
+/** Shows one window at a time; `open` resolves with what its content closes with (null if dismissed). `dismiss` closes it. */
 export function useDialogs() {
   const [content, setContent] = useState<ReactNode>(null)
-  const open = useCallback(<T,>(render: (close: (result: T | null) => void) => ReactNode) => new Promise<T | null>((resolve) => {
-    setContent(render((result) => { setContent(null); resolve(result) }))
-  }), [])
-  return [content, open] as const
+  const current = useRef<() => void>(() => {})
+  const dismiss = useCallback(() => current.current(), [])
+  const open = useCallback(<T,>(render: (close: (result: T | null) => void) => ReactNode) => {
+    dismiss()
+    return new Promise<T | null>((resolve) => {
+      let closed = false
+      const close = (result: T | null) => {
+        if (closed) return
+        closed = true
+        current.current = () => {}
+        setContent(null)
+        resolve(result)
+      }
+      current.current = () => close(null)
+      setContent(<Fragment key={Math.random()}>{render(close)}</Fragment>)
+    })
+  }, [dismiss])
+  return [content, open, dismiss] as const
 }
 
 export type OpenDialog = ReturnType<typeof useDialogs>[1]
@@ -30,6 +46,68 @@ export const MessageWindow = ({ title, text, yes, close }: { title: string; text
     <div className="buttons">
       {yes && <button onClick={() => close(true)}>{yes}</button>}
       <button autoFocus onClick={() => close(null)}>{yes ? 'No' : 'OK'}</button>
+    </div>
+  </Window>
+)
+
+/** Asks the person to enter a code on Microsoft's page, and waits until they have. Closes with true, or what went wrong. */
+export function SignInWindow({ title, code, host, close }: { title: string; code: SignInCode; host: Host; close(result: true | Error | null): void }) {
+  const finish = useRef(close)
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    code.done.then(() => finish.current(true), (error: Error) => finish.current(error))
+    return code.cancel
+  }, [code])
+  return (
+    <Window title={`${title}: sign in to Microsoft`} onClose={() => close(null)}>
+      <p className="message">This needs one more sign-in, because your Dataverse connection only works for Dataverse. Use your own account, in this environment's tenant.</p>
+      <div className="title">1. Copy this code</div>
+      <div className="code-row">
+        <output aria-label="Sign-in code">{code.code}</output>
+        <button onClick={() => void host.copy(code.code).then(() => setCopied(true))}>{copied ? 'Copied' : 'Copy'}</button>
+      </div>
+      <div className="title">2. Enter it on Microsoft's page</div>
+      <div><button className="plain" onClick={() => void host.openLink(code.url)}>Open {code.url.replace('https://', '')}</button></div>
+      <p className="note">Microsoft's page names the app you are signing in to: Microsoft Teams, unless you use your own app registration. Only enter a
+        code you asked for yourself. The sign-in is forgotten when you close this tool.</p>
+      <p className="note" role="status">Waiting for you to sign in...</p>
+      <div className="buttons"><button onClick={() => close(null)}>Cancel</button></div>
+    </Window>
+  )
+}
+
+/** Asks for an app registration's client ID; empty goes back to Microsoft's Teams sign-in. */
+export function ClientIdWindow({ clientId, problem, close }: { clientId: string; problem: string; close(result: string | null): void }) {
+  const [value, setValue] = useState(clientId)
+  const valid = value.trim() === '' ? clientId !== '' : /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.trim())
+  return (
+    <Window title="Microsoft sign-in" onClose={() => close(null)}>
+      <p className="message problem">{problem}</p>
+      <p className="note">In an Entra ID app registration in your tenant:</p>
+      <ol>
+        <li>Authentication: set "Allow public client flows" to Yes.</li>
+        <li>API permissions: add the Approvals API's delegated permission, and Microsoft Graph's Mail.Send and User.ReadBasic.All for reminders. Grant admin consent if required.</li>
+      </ol>
+      <label className="title" htmlFor="client-id">Application (client) ID</label>
+      <input id="client-id" type="text" value={value} onChange={(event) => setValue(event.target.value)} />
+      <p className="note">If your organisation blocks signing in with a code, your own app registration will not help: ask your Entra administrator.
+        {clientId && " Leave this empty to go back to Microsoft's Teams sign-in."}</p>
+      <div className="buttons">
+        <button disabled={!valid} onClick={() => close(value.trim())}>OK</button>
+        <button onClick={() => close(null)}>Cancel</button>
+      </div>
+    </Window>
+  )
+}
+
+/** Asks whether to finish a batch cut short: yes, no (forget it) or later. */
+export const UnfinishedWindow = ({ title, text, canRetry, close }: { title: string; text: string; canRetry: boolean; close(result: 'retry' | 'forget' | null): void }) => (
+  <Window title={title} onClose={() => close(null)}>
+    <p className="message">{text}</p>
+    <div className="buttons">
+      {canRetry && <button onClick={() => close('retry')}>Try again</button>}
+      <button onClick={() => close('forget')}>{canRetry ? 'Forget it' : 'OK'}</button>
+      {canRetry && <button autoFocus onClick={() => close(null)}>Ask me next time</button>}
     </div>
   </Window>
 )
@@ -159,7 +237,12 @@ export function ReassignWindow({ title, requests, people, skipped, environment, 
   const [ticked, setTicked] = useState(() => onlyRequests(requests))
   const chosen = requests.filter((request) => ticked.has(request.id))
   const person = people.find((item) => item.id === personId)
-  const refused = (id: string) => chosen.length > 0 && chosen.every((request) => whyNotReassignTo(request, id)) ? whyNotReassignTo(chosen[0], id) : null
+  /** Why none of the ticked requests can go to someone, or null if at least one can. */
+  const refused = (id: string) => {
+    const reasons = new Set(chosen.map((request) => whyNotReassignTo(request, id)))
+    return reasons.size === 0 || reasons.has(null) ? null : reasons.size === 1 ? [...reasons][0] : 'already in these approvals'
+  }
+  const leftOut = person ? [...new Set(chosen.filter((request) => whyNotReassignTo(request, person.id)).map((request) => request.title))] : []
   const found = people.filter(({ name, email }) => `${name} ${email}`.toLowerCase().includes(search.trim().toLowerCase())).slice(0, 100)
   const severalApprovers = ticked.size < requests.length || onlyRequests(requests).size < requests.length
   return (
@@ -174,6 +257,9 @@ export function ReassignWindow({ title, requests, people, skipped, environment, 
           return <option key={id} value={id} disabled={reason !== null}>{name}  &lt;{email}&gt;{reason && ` (${reason})`}</option>
         })}
       </select>
+      {found.length === 0 && <p className="note">No one in this environment matches "{search.trim()}".</p>}
+      {person && refused(person.id) && <p className="note">{person.name} is {refused(person.id)}. Pick someone else.</p>}
+      {person && !refused(person.id) && leftOut.length > 0 && <p className="note">Will not be reassigned ({person.name} is already in them): {leftOut.join(', ')}.</p>}
       {severalApprovers && (
         <>
           <div className="title">Approvers to replace</div>
@@ -197,7 +283,8 @@ interface RemindProps {
   skipped: string[]
   environment: string
   fill(request: PendingRequest, template: string): string
-  close(result: { subject: string; message: string; requests: PendingRequest[] } | null): void
+  /** `send`: email them now, rather than open drafts to send by hand. */
+  close(result: { subject: string; message: string; requests: PendingRequest[]; send: boolean } | null): void
 }
 
 export function RemindWindow({ title, subject: firstSubject, message: firstMessage, requests, skipped, environment, fill, close }: RemindProps) {
@@ -207,6 +294,8 @@ export function RemindWindow({ title, subject: firstSubject, message: firstMessa
   const lastBox = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
   const messageBox = useRef<HTMLTextAreaElement>(null)
   const chosen = requests.filter((request) => ticked.has(request.id))
+  const ready = chosen.length > 0 && subject.trim() !== '' && message.trim() !== ''
+  const finish = (send: boolean) => close({ subject: subject.trim(), message: message.trim(), requests: chosen, send })
 
   function insert(placeholder: string) {
     const box = lastBox.current ?? messageBox.current!
@@ -232,12 +321,11 @@ export function RemindWindow({ title, subject: firstSubject, message: firstMessa
       <pre className="email">{chosen.length === 0 ? '(Tick an approver to see the preview.)' : `Subject: ${fill(chosen[0], subject)}\n\n${fill(chosen[0], message)}`}</pre>
       <div className="title">Remind</div>
       <TickList items={requests.map((request) => ({ id: request.id, label: requestLabel(request) }))} ticked={ticked} onTicked={setTicked} />
-      <p className="note">Opens an email draft for each approver in Outlook on the web. Nothing is sent until you press Send there, and nothing in the approval changes.</p>
+      <p className="note">Each approver gets an email from your mailbox. Nothing in the approval changes. Or open drafts in Outlook on the web, to check and send yourself.</p>
       <Notes requests={requests} skipped={skipped} environment={environment} />
       <div className="buttons">
-        <button disabled={chosen.length === 0 || !subject.trim() || !message.trim()} onClick={() => close({ subject: subject.trim(), message: message.trim(), requests: chosen })}>
-          {chosen.length > 1 ? `Open ${chosen.length} drafts` : 'Open draft'}
-        </button>
+        <button disabled={!ready} onClick={() => finish(true)}>{chosen.length > 1 ? `Send ${chosen.length} reminders` : 'Send reminder'}</button>
+        <button disabled={!ready} onClick={() => finish(false)}>{chosen.length > 1 ? 'Open drafts' : 'Open draft'}</button>
         <button onClick={() => close(null)}>Close</button>
       </div>
     </Window>

@@ -28,6 +28,16 @@ export function fillTemplate(template: string, { approver, title, sender, link }
   return template.replace(/\[(First name|Approver|Title|Link|Sender)\]/gi, (_, key: string) => values[key.toLowerCase()])
 }
 
+/** As {@link fillTemplate}, as HTML for an email: line breaks kept, [Link] clickable, and nothing filled in read as HTML. */
+export function fillTemplateAsHtml(template: string, values: ReminderValues): string {
+  const link = escapeHtml(values.link)
+  return fillTemplate(escapeHtml(template), {
+    approver: escapeHtml(values.approver), title: escapeHtml(values.title), sender: escapeHtml(values.sender), link: `<a href="${link}">${link}</a>`,
+  }).replace(/\n/g, '<br>')
+}
+
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (letter) => `&#${letter.charCodeAt(0)};`)
+
 /** Outlook on the web's new-message page, filled in and ready to send. */
 export const draftLink = (to: string, subject: string, body: string) =>
   `https://outlook.office.com/mail/deeplink/compose?to=${encodeURIComponent(to)}`

@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useRef } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef } from 'react'
 import { QUERY_END } from '../services/approvals'
 import { describeProblem, validateFilter } from '../services/filterXml'
 
@@ -13,6 +13,24 @@ interface Props {
 /** The query the grid runs. Only its <filter> can be edited; it is coloured and checked while typing. */
 export function QueryEditor({ queryStart, tableColumns, filter, onFilter, onRun }: Props) {
   const colours = useRef<HTMLPreElement>(null)
+  // The browser forgets its own undo steps when the grid's filters are written into the query, so keep them here.
+  const history = useRef({ undo: [] as string[], redo: [] as string[], text: filter })
+  useEffect(() => {
+    const { current } = history
+    if (filter === current.text) return
+    current.undo.push(current.text)
+    current.redo = []
+    current.text = filter
+  }, [filter])
+
+  function step(from: string[], to: string[]) {
+    const text = from.pop()
+    if (text === undefined) return
+    to.push(filter)
+    history.current.text = text
+    onFilter(text)
+  }
+
   const problems = useMemo(() => validateFilter(filter, tableColumns), [filter, tableColumns])
   const error = problems.find((problem) => problem.isError)
   const status = problems.length > 0
@@ -31,9 +49,14 @@ export function QueryEditor({ queryStart, tableColumns, filter, onFilter, onRun 
         <textarea aria-label="Filter" spellCheck={false} wrap="off" value={filter} onChange={(event) => onFilter(event.target.value)}
           onScroll={(event) => { colours.current!.style.transform = `translate(${-event.currentTarget.scrollLeft}px, ${-event.currentTarget.scrollTop}px)` }}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter' || !event.ctrlKey) return
+            const { undo, redo } = history.current
+            const key = event.key.toLowerCase()
+            if (!event.ctrlKey || event.altKey) return
+            if (key === 'enter') { if (!error) onRun() }
+            else if (key === 'z' && !event.shiftKey) step(undo, redo)
+            else if (key === 'y' || key === 'z') step(redo, undo)
+            else return
             event.preventDefault()
-            if (!error) onRun()
           }} />
       </div>
       <pre className="code fixed">{highlight(QUERY_END)}</pre>

@@ -92,18 +92,19 @@ input[type='text'], textarea, select { background: var(--window); border: 1px so
 .run .warning { color: var(--warn); }
 
 /* Plain buttons */
-.run button, dialog .buttons button, dialog .insert button, .filter-menu button { background: var(--off-line); border: 1px solid var(--line); padding: 4px 14px; }
-:root[data-theme='dark'] :is(.run button, dialog .buttons button, dialog .insert button, .filter-menu button) { background: #3d3d3d; }
-:is(.run button, dialog .buttons button, dialog .insert button, .filter-menu button):hover:enabled { background: var(--hover); border-color: var(--select); }
+.run button, dialog .buttons button, dialog .insert button, dialog .code-row button, dialog .plain, .filter-menu button { background: var(--off-line); border: 1px solid var(--line); padding: 4px 14px; }
+:root[data-theme='dark'] :is(.run button, dialog .buttons button, dialog .insert button, dialog .code-row button, dialog .plain, .filter-menu button) { background: #3d3d3d; }
+:is(.run button, dialog .buttons button, dialog .insert button, dialog .code-row button, dialog .plain, .filter-menu button):hover:enabled { background: var(--hover); border-color: var(--select); }
 button:disabled { color: var(--off-text); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 /* Grid */
-.split { flex: 1; min-height: 120px; display: grid; }
+.split { flex: 1; min-height: 120px; display: grid; grid-template-rows: minmax(0, 1fr); }
 .splitter { cursor: col-resize; touch-action: none; }
 .grid { background: var(--workspace); border: 1px solid var(--line); overflow: auto; outline: none; }
 .grid:focus-visible { border-color: var(--accent); }
 .grid.failed p { margin: 12px; padding: 10px 12px; background: var(--window); color: var(--bad); white-space: pre-wrap; }
+.grid .none { margin: 12px; display: inline-block; padding: 8px 12px; background: var(--window); position: sticky; left: 12px; }
 .grid table { border-collapse: separate; border-spacing: 0; table-layout: fixed; width: 0; margin-right: 80px; }
 .grid th, .grid td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 0 4px; text-align: left; font-weight: normal; }
 .grid th { position: sticky; top: 0; z-index: 1; background: var(--face); padding: 4px; }
@@ -157,10 +158,19 @@ button:disabled { color: var(--off-text); }
 .approved .circle { border-color: var(--good); }
 .rejected .circle { border-color: var(--bad); }
 .responded .circle { border-color: var(--muted); }
-.notstarted .circle { opacity: 0.6; }
+.notstarted .circle, .reassigned .circle { opacity: 0.6; }
 .badge { position: absolute; right: -2px; bottom: -2px; width: 22px; height: 22px; line-height: 18px; border-radius: 50%; border: 2px solid var(--window); color: #fff; font-size: 10.7px; font-weight: bold; }
 .approved .badge { background: #107c10; }
 .rejected .badge { background: #c50f1f; }
+.bubble { position: absolute; right: -17px; top: -6px; }
+.bubble button { display: block; width: 24px; height: 17px; padding: 0; border: 2px solid var(--window); border-radius: 6px; background: #0f6cbd; color: #fff;
+  font-size: 14.7px; font-weight: bold; line-height: 5px; cursor: help; }
+.bubble button::after { content: ''; position: absolute; left: 6px; top: 14px; border-top: 6px solid #0f6cbd; border-right: 7px solid transparent; }
+.bubble button:focus-visible { outline: 2px solid var(--text); }
+.bubble [role='tooltip'] { position: fixed; z-index: 10; max-width: 320px; overflow: auto; padding: 6px 9px; background: var(--window); border: 1px solid var(--line);
+  box-shadow: 2px 2px 6px #0004; font-size: 12px; text-align: left; white-space: pre-wrap; overflow-wrap: break-word; }
+.down { position: relative; width: 0; height: 20px; margin: -4px auto 8px; border-left: 2px solid #8a8886; }
+.down::after { content: ''; position: absolute; left: -6px; bottom: -5px; border: 5px solid transparent; border-top: 7px solid #8a8886; border-bottom: 0; }
 .person .name { margin-top: 5px; font-weight: 600; line-height: 14px; }
 .person .job { color: var(--muted); font-size: 11.3px; line-height: 13px; }
 .person .state { color: var(--muted); font-size: 10.7px; line-height: 13px; margin-top: 1px; }
@@ -202,6 +212,10 @@ dialog .list { max-height: 130px; min-height: 48px; flex: none; }
 dialog .note { margin: 3px 0 0; color: var(--muted); }
 dialog .message { margin: 4px 0 8px; white-space: pre-wrap; user-select: text; }
 dialog .buttons { margin-top: 10px; }
+dialog .problem { color: var(--bad); }
+dialog ol { margin: 0; padding-left: 20px; color: var(--muted); }
+dialog .code-row { display: flex; align-items: center; gap: 8px; }
+dialog output { flex: 1; padding: 6px 10px; background: var(--window); border: 1px solid var(--line); font: 600 22px Consolas, monospace; letter-spacing: 3px; text-align: center; user-select: all; }
 dialog .response { display: grid; grid-template-columns: 1fr 200px; align-items: center; gap: 8px; }
 dialog .insert { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 dialog .insert button { padding: 2px 8px; }
